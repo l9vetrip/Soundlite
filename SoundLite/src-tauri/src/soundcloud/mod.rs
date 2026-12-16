@@ -1,0 +1,459 @@
+use crate::audio::AudioEngine;
+use crate::database::DbState;
+use crate::network::{NetworkManager, RequestContour};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tauri::State;
+use tauri_plugin_shell::ShellExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::RwLock;
+use url::Url;
+
+const REDIRECT_URI: &str = "http://127.0.0.1:45821/callback";
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundCloudTokens {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at: u64,
+    pub client_id: String,
+    pub client_secret: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackDto {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub artist_id: Option<u64>,
+    pub duration_ms: u64,
+    pub artwork_url: Option<String>,
+    pub permalink_url: Option<String>,
+    pub playback_count: Option<u64>,
+    pub likes_count: Option<u64>,
+    pub access: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserProfileDto {
+    pub id: u64,
+    pub username: String,
+    pub full_name: Option<String>,
+    pub city: Option<String>,
+    pub description: Option<String>,
+    pub avatar_url: Option<String>,
+    pub followers_count: u64,
+    pub followings_count: u64,
+    pub track_count: u64,
+    pub likes_count: u64,
+    pub created_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ScApiUser {
+    id: u64,
+    username: String,
+    full_name: Option<String>,
+    city: Option<String>,
+    description: Option<String>,
+    avatar_url: Option<String>,
+    followers_count: Option<u64>,
+    followings_count: Option<u64>,
+    track_count: Option<u64>,
+    public_favorites_count: Option<u64>,
+    created_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ScApiTrack {
+    id: u64,
+    title: String,
+    duration: Option<u64>,
+    artwork_url: Option<String>,
+    permalink_url: Option<String>,
+    playback_count: Option<u64>,
+    favoritings_count: Option<u64>,
+    access: Option<String>,
+    user: Option<ScApiUser>,
+}
+
+#[derive(Deserialize)]
+struct ScStreamsResponse {
+    http_mp3_128_url: Option<String>,
+    preview_mp3_128_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in: Option<u64>,
+}
+
+pub struct SoundCloudState {
+    tokens: RwLock<Option<SoundCloudTokens>>,
+}
+
+impl SoundCloudState {
+    pub fn new() -> Self {
+        Self {
+            tokens: RwLock::new(None),
+        }
+    }
+
+    async fn get_access_token(&self) -> Result<String, String> {
+        let guard = self.tokens.read().await;
+        guard
+            .as_ref()
+            .map(|t| t.access_token.clone())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Требуется авторизация в аккаунте SoundCloud".to_string())
+    }
+}
+
+fn map_track(t: ScApiTrack) -> TrackDto {
+    let artwork = t
+        .artwork_url
+        .map(|u| u.replace("-large.", "-t300x300."));
+    TrackDto {
+        id: t.id.to_string(),
+        title: t.title,
+        artist: t
+            .user
+            .as_ref()
+            .map(|u| u.username.clone())
+            .unwrap_or_else(|| "Unknown".to_string()),
+        artist_id: t.user.map(|u| u.id),
+        duration_ms: t.duration.unwrap_or(0),
+        artwork_url: artwork,
+        permalink_url: t.permalink_url,
+        playback_count: t.playback_count,
+        likes_count: t.favoritings_count,
+        access: t.access.unwrap_or_else(|| "playable".to_string()),
+    }
+}
+
+fn map_profile(u: ScApiUser) -> UserProfileDto {
+    UserProfileDto {
+        id: u.id,
+        username: u.username,
+        full_name: u.full_name,
+        city: u.city,
+        description: u.description,
+        avatar_url: u.avatar_url.map(|s| s.replace("-large.", "-t300x300.")),
+        followers_count: u.followers_count.unwrap_or(0),
+        followings_count: u.followings_count.unwrap_or(0),
+        track_count: u.track_count.unwrap_or(0),
+        likes_count: u.public_favorites_count.unwrap_or(0),
+        created_at: u.created_at,
+    }
+}
+
+#[tauri::command]
+pub async fn sc_start_oauth(
+    app: tauri::AppHandle,
+    sc: State<'_, SoundCloudState>,
+    net: State<'_, NetworkManager>,
+    db: State<'_, DbState>,
+    client_id: String,
+    client_secret: Option<String>,
+) -> Result<UserProfileDto, String> {
+    let cid = client_id.trim().to_string();
+    if cid.is_empty() {
+        return Err("Укажите SoundCloud Client ID".to_string());
+    }
+
+    // Generate PKCE code_verifier & code_challenge (OAuth 2.1)
+    let mut verifier_bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut verifier_bytes);
+    let code_verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
+    let challenge_hash = Sha256::digest(code_verifier.as_bytes());
+    let code_challenge = URL_SAFE_NO_PAD.encode(challenge_hash);
+
+    let mut state_bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut state_bytes);
+    let expected_state = URL_SAFE_NO_PAD.encode(state_bytes);
+
+    let listener = TcpListener::bind("127.0.0.1:45821")
+        .await
+        .map_err(|e| format!("Не удалось открыть порт обратного вызова 45821: {e}"))?;
+
+    let mut auth_url = Url::parse("https://secure.soundcloud.com/authorize").unwrap();
+    auth_url
+        .query_pairs_mut()
+        .append_pair("client_id", &cid)
+        .append_pair("redirect_uri", REDIRECT_URI)
+        .append_pair("response_type", "code")
+        .append_pair("code_challenge", &code_challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("state", &expected_state);
+
+    app.shell()
+        .open(auth_url.as_str(), None)
+        .map_err(|e| format!("Не удалось открыть браузер: {e}"))?;
+
+    // Wait up to 120 seconds for one-shot OAuth callback
+    let (mut socket, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        listener.accept(),
+    )
+    .await
+    .map_err(|_| "Время ожидания авторизации в браузере истекло".to_string())?
+    .map_err(|e| e.to_string())?;
+
+    let mut buf = [0u8; 2048];
+    let n = socket.read(&mut buf).await.map_err(|e| e.to_string())?;
+    let req_str = String::from_utf8_lossy(&buf[..n]);
+    let first_line = req_str.lines().next().unwrap_or("");
+    let path_part = first_line.split_whitespace().nth(1).unwrap_or("/");
+    let callback_url = Url::parse(&format!("http://127.0.0.1:45821{path_part}"))
+        .map_err(|_| "Некорректный ответ OAuth".to_string())?;
+
+    let mut auth_code = None;
+    let mut returned_state = None;
+    for (k, v) in callback_url.query_pairs() {
+        if k == "code" {
+            auth_code = Some(v.to_string());
+        } else if k == "state" {
+            returned_state = Some(v.to_string());
+        }
+    }
+
+    let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body style='background:#0e0e10;color:#fff;font-family:sans-serif;text-align:center;padding-top:60px'><h2>Вход в SoundLite выполнен</h2><p>Эту вкладку можно закрыть.</p></body></html>";
+    let _ = socket.write_all(html.as_bytes()).await;
+
+    if returned_state.as_deref() != Some(expected_state.as_str()) {
+        return Err("Ошибка проверки OAuth state".to_string());
+    }
+    let code = auth_code.ok_or_else(|| "Код авторизации не получен".to_string())?;
+
+    // Exchange authorization code for tokens
+    let client = net
+        .build_client(RequestContour::Auth, Some("secure.soundcloud.com"))
+        .await?;
+    let mut form = vec![
+        ("grant_type", "authorization_code"),
+        ("client_id", cid.as_str()),
+        ("redirect_uri", REDIRECT_URI),
+        ("code_verifier", code_verifier.as_str()),
+        ("code", code.as_str()),
+    ];
+    let secret_owned = client_secret.unwrap_or_default();
+    if !secret_owned.trim().is_empty() {
+        form.push(("client_secret", secret_owned.trim()));
+    }
+
+    let resp = client
+        .post("https://secure.soundcloud.com/oauth/token")
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| crate::network::classify_reqwest_error(&e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Ошибка обмена токена SoundCloud: HTTP {}", resp.status()));
+    }
+    let token_res: TokenResponse = resp.json().await.map_err(|e| e.to_string())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    let tokens = SoundCloudTokens {
+        access_token: token_res.access_token,
+        refresh_token: token_res.refresh_token,
+        expires_at: now + token_res.expires_in.unwrap_or(3600),
+        client_id: cid,
+        client_secret: if secret_owned.is_empty() {
+            None
+        } else {
+            Some(secret_owned)
+        },
+    };
+
+    if let Ok(json_str) = serde_json::to_string(&tokens) {
+        if let Ok(conn) = db.conn.lock() {
+            let _ = conn.execute(
+                "INSERT INTO kv_settings (key, value) VALUES ('sc_tokens', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![json_str],
+            );
+        }
+    }
+    *sc.tokens.write().await = Some(tokens);
+
+    sc_get_me_inner(&sc, &net).await
+}
+
+async fn sc_get_me_inner(
+    sc: &SoundCloudState,
+    net: &NetworkManager,
+) -> Result<UserProfileDto, String> {
+    let token = sc.get_access_token().await?;
+    let client = net
+        .build_client(RequestContour::Api, Some("api.soundcloud.com"))
+        .await?;
+    let resp = client
+        .get("https://api.soundcloud.com/me")
+        .header("Authorization", format!("OAuth {token}"))
+        .send()
+        .await
+        .map_err(|e| crate::network::classify_reqwest_error(&e))?;
+    if !resp.status().is_success() {
+        return Err(format!("Ошибка загрузки профиля: HTTP {}", resp.status()));
+    }
+    let user: ScApiUser = resp.json().await.map_err(|e| e.to_string())?;
+    Ok(map_profile(user))
+}
+
+#[tauri::command]
+pub async fn sc_restore_session(
+    sc: State<'_, SoundCloudState>,
+    net: State<'_, NetworkManager>,
+    db: State<'_, DbState>,
+) -> Result<Option<UserProfileDto>, String> {
+    let saved_json: Option<String> = {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT value FROM kv_settings WHERE key = 'sc_tokens'")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        if let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            Some(row.get(0).map_err(|e| e.to_string())?)
+        } else {
+            None
+        }
+    };
+    let Some(json) = saved_json else {
+        return Ok(None);
+    };
+    let tokens: SoundCloudTokens = match serde_json::from_str(&json) {
+        Ok(t) => t,
+        Err(_) => return Ok(None),
+    };
+    *sc.tokens.write().await = Some(tokens);
+    match sc_get_me_inner(&sc, &net).await {
+        Ok(profile) => Ok(Some(profile)),
+        Err(_) => Ok(None),
+    }
+}
+
+#[tauri::command]
+pub async fn sc_logout(
+    sc: State<'_, SoundCloudState>,
+    db: State<'_, DbState>,
+) -> Result<(), String> {
+    *sc.tokens.write().await = None;
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM kv_settings WHERE key = 'sc_tokens'", [])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sc_search_tracks(
+    sc: State<'_, SoundCloudState>,
+    net: State<'_, NetworkManager>,
+    query: String,
+) -> Result<Vec<TrackDto>, String> {
+    let token = sc.get_access_token().await?;
+    let client = net
+        .build_client(RequestContour::Api, Some("api.soundcloud.com"))
+        .await?;
+    let mut url = Url::parse("https://api.soundcloud.com/tracks").unwrap();
+    url.query_pairs_mut()
+        .append_pair("q", query.trim())
+        .append_pair("access", "playable,preview")
+        .append_pair("limit", "40");
+
+    let resp = client
+        .get(url)
+        .header("Authorization", format!("OAuth {token}"))
+        .send()
+        .await
+        .map_err(|e| crate::network::classify_reqwest_error(&e))?;
+
+    if resp.status().as_u16() == 429 {
+        return Err("Превышен лимит запросов SoundCloud API (429). Повторите чуть позже.".to_string());
+    }
+    if !resp.status().is_success() {
+        return Err(format!("Ошибка поиска SoundCloud: HTTP {}", resp.status()));
+    }
+    let list: Vec<ScApiTrack> = resp.json().await.map_err(|e| e.to_string())?;
+    Ok(list.into_iter().map(map_track).collect())
+}
+
+#[tauri::command]
+pub async fn sc_get_likes(
+    sc: State<'_, SoundCloudState>,
+    net: State<'_, NetworkManager>,
+) -> Result<Vec<TrackDto>, String> {
+    let token = sc.get_access_token().await?;
+    let client = net
+        .build_client(RequestContour::Api, Some("api.soundcloud.com"))
+        .await?;
+    let resp = client
+        .get("https://api.soundcloud.com/me/likes/tracks?limit=50")
+        .header("Authorization", format!("OAuth {token}"))
+        .send()
+        .await
+        .map_err(|e| crate::network::classify_reqwest_error(&e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Ошибка загрузки избранного: HTTP {}", resp.status()));
+    }
+    let list: Vec<ScApiTrack> = resp.json().await.map_err(|e| e.to_string())?;
+    Ok(list.into_iter().map(map_track).collect())
+}
+
+#[tauri::command]
+pub async fn sc_play_track(
+    sc: State<'_, SoundCloudState>,
+    net: State<'_, NetworkManager>,
+    audio: State<'_, AudioEngine>,
+    track_id: String,
+) -> Result<(), String> {
+    let token = sc.get_access_token().await?;
+    let api_client = net
+        .build_client(RequestContour::Api, Some("api.soundcloud.com"))
+        .await?;
+    let stream_meta_url = format!("https://api.soundcloud.com/tracks/{track_id}/streams");
+    let resp = api_client
+        .get(&stream_meta_url)
+        .header("Authorization", format!("OAuth {token}"))
+        .send()
+        .await
+        .map_err(|e| crate::network::classify_reqwest_error(&e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Трек недоступен для потокового воспроизведения (HTTP {})", resp.status()));
+    }
+    let streams: ScStreamsResponse = resp.json().await.map_err(|e| e.to_string())?;
+    let stream_url = streams
+        .http_mp3_128_url
+        .or(streams.preview_mp3_128_url)
+        .ok_or_else(|| "Для этого трека нет доступного MP3-потока".to_string())?;
+
+    let media_url = Url::parse(&stream_url).map_err(|e| e.to_string())?;
+    let media_client = net
+        .build_client(RequestContour::AudioStream, media_url.host_str())
+        .await?;
+    let audio_resp = media_client
+        .get(stream_url)
+        .header("Authorization", format!("OAuth {token}"))
+        .send()
+        .await
+        .map_err(|e| crate::network::classify_reqwest_error(&e))?;
+
+    if !audio_resp.status().is_success() {
+        return Err(format!("Ошибка загрузки аудиопотока: HTTP {}", audio_resp.status()));
+    }
+    let bytes = audio_resp.bytes().await.map_err(|e| e.to_string())?;
+    audio.play_bytes(bytes.to_vec())
+}
