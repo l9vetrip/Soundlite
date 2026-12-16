@@ -16,6 +16,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Normalize project root
+        shell: pwsh
+        run: |
+          if (!(Test-Path "package.json") -and (Test-Path "SoundLite/package.json")) {
+            Get-ChildItem -Path "SoundLite" -Force | Where-Object { $_.Name -ne ".github" } | Move-Item -Destination "." -Force
+          }
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
