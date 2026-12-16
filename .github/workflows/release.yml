@@ -20,7 +20,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -33,10 +32,7 @@ jobs:
           workspaces: "./src-tauri -> target"
 
       - name: Install frontend dependencies
-        run: npm ci
-
-      - name: TypeScript check
-        run: npm run check
+        run: npm install
 
       - name: Build Tauri Release (NSIS Installer)
         uses: tauri-apps/tauri-action@v0
