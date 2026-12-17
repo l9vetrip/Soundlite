@@ -22,6 +22,11 @@ jobs:
           if (!(Test-Path "package.json") -and (Test-Path "SoundLite/package.json")) {
             Get-ChildItem -Path "SoundLite" -Force | Where-Object { $_.Name -ne ".github" } | Move-Item -Destination "." -Force
           }
+          Remove-Item -Path "Cargo.toml", "tauri.conf.json", "build.rs" -Force -ErrorAction SilentlyContinue
+          Write-Host "=== ROOT FILES ==="
+          Get-ChildItem -Force | Select-Object Name
+          Write-Host "=== SRC-TAURI FILES ==="
+          Get-ChildItem -Path "src-tauri" -Force -ErrorAction SilentlyContinue | Select-Object Name
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -42,11 +47,7 @@ jobs:
         run: npm install
 
       - name: Build Tauri Release (NSIS Installer)
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          args: --bundles nsis
+        run: npm run tauri build -- --bundles nsis
 
       - name: Prepare Portable EXE & ZIP
         shell: pwsh
