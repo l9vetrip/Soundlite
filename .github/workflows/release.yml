@@ -20,10 +20,17 @@ jobs:
         shell: pwsh
         run: |
           if (!(Test-Path "SoundLite-Project.zip")) {
-            throw "SoundLite-Project.zip не найден в корне репозитория!"
+            Write-Error "SoundLite-Project.zip not found in repo root!"
+            exit 1
           }
-          Remove-Item -Path "build-src" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force build-src -ErrorAction SilentlyContinue
           Expand-Archive -Path "SoundLite-Project.zip" -DestinationPath "build-src" -Force
+          if (!(Test-Path "build-src/SoundLite/src-tauri/Cargo.toml")) {
+            Write-Error "Invalid archive layout: build-src/SoundLite/src-tauri/Cargo.toml missing"
+            exit 1
+          }
+          Write-Host "=== Version check ==="
+          Select-String -Path "build-src/SoundLite/src/App.svelte" -Pattern "v0\.2\.1"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -53,11 +60,11 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist-release | Out-Null
           $exePath = "build-src/SoundLite/src-tauri/target/release/soundlite.exe"
-          Copy-Item $exePath "dist-release/SoundLite-Portable.exe"
+          Copy-Item $exePath "dist-release/SoundLite-Portable.exe" -Force
           Compress-Archive -Path "dist-release/SoundLite-Portable.exe" -DestinationPath "dist-release/SoundLite-Portable-win64.zip" -Force
           $nsisDir = "build-src/SoundLite/src-tauri/target/release/bundle/nsis"
           Get-ChildItem "$nsisDir/*-setup.exe" | Select-Object -First 1 | ForEach-Object {
-            Copy-Item $_.FullName "dist-release/SoundLite-Setup.exe"
+            Copy-Item $_.FullName "dist-release/SoundLite-Setup.exe" -Force
           }
 
       - name: Upload Build Artifacts
