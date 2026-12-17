@@ -16,17 +16,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Normalize project root
+      - name: Unpack SoundLite-Project.zip
         shell: pwsh
         run: |
-          if (!(Test-Path "package.json") -and (Test-Path "SoundLite/package.json")) {
-            Get-ChildItem -Path "SoundLite" -Force | Where-Object { $_.Name -ne ".github" } | Move-Item -Destination "." -Force
+          if (!(Test-Path "SoundLite-Project.zip")) {
+            throw "SoundLite-Project.zip не найден в корне репозитория!"
           }
-          Remove-Item -Path "Cargo.toml", "tauri.conf.json", "build.rs" -Force -ErrorAction SilentlyContinue
-          Write-Host "=== ROOT FILES ==="
-          Get-ChildItem -Force | Select-Object Name
-          Write-Host "=== SRC-TAURI FILES ==="
-          Get-ChildItem -Path "src-tauri" -Force -ErrorAction SilentlyContinue | Select-Object Name
+          Remove-Item -Path "build-src" -Recurse -Force -ErrorAction SilentlyContinue
+          Expand-Archive -Path "SoundLite-Project.zip" -DestinationPath "build-src" -Force
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -41,22 +38,24 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: "./src-tauri -> target"
+          workspaces: "./build-src/SoundLite/src-tauri -> target"
 
       - name: Install frontend dependencies
+        working-directory: build-src/SoundLite
         run: npm install
 
       - name: Build Tauri Release (NSIS Installer)
+        working-directory: build-src/SoundLite
         run: npm run tauri build -- --bundles nsis
 
       - name: Prepare Portable EXE & ZIP
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist-release | Out-Null
-          $exePath = "src-tauri/target/release/soundlite.exe"
+          $exePath = "build-src/SoundLite/src-tauri/target/release/soundlite.exe"
           Copy-Item $exePath "dist-release/SoundLite-Portable.exe"
           Compress-Archive -Path "dist-release/SoundLite-Portable.exe" -DestinationPath "dist-release/SoundLite-Portable-win64.zip" -Force
-          $nsisDir = "src-tauri/target/release/bundle/nsis"
+          $nsisDir = "build-src/SoundLite/src-tauri/target/release/bundle/nsis"
           Get-ChildItem "$nsisDir/*-setup.exe" | Select-Object -First 1 | ForEach-Object {
             Copy-Item $_.FullName "dist-release/SoundLite-Setup.exe"
           }
@@ -69,13 +68,3 @@ jobs:
             dist-release/SoundLite-Setup.exe
             dist-release/SoundLite-Portable.exe
             dist-release/SoundLite-Portable-win64.zip
-
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist-release/SoundLite-Setup.exe
-            dist-release/SoundLite-Portable.exe
-            dist-release/SoundLite-Portable-win64.zip
-          generate_release_notes: true
