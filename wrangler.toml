@@ -1,0 +1,10 @@
+name = "soundlite-auth-relay"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+# Замените на ваш реальный адрес воркера + /auth/callback
+SC_REDIRECT_URI = "https://soundlite-auth-relay.<subdomain>.workers.dev/auth/callback"
+# SC_CLIENT_ID и SC_CLIENT_SECRET задаются через secrets:
+# npx wrangler secret put SC_CLIENT_ID
+# npx wrangler secret put SC_CLIENT_SECRET

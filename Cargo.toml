@@ -1,0 +1,40 @@
+[package]
+name = "soundlite"
+version = "0.1.0"
+description = "Lightweight native desktop SoundCloud client"
+authors = ["SoundLite"]
+edition = "2021"
+rust-version = "1.78"
+
+[lib]
+name = "soundlite_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.0", features = [] }
+
+[dependencies]
+tauri = { version = "2.2", features = ["tray-icon"] }
+tauri-plugin-shell = "2.2"
+tauri-plugin-global-shortcut = "2.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "socks"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+rodio = { version = "0.20", default-features = false, features = ["symphonia-all"] }
+dirs = "6.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
+base64 = "0.22"
+sha2 = "0.10"
+rand = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
