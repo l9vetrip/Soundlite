@@ -22,6 +22,7 @@ pub struct SoundCloudTokens {
     pub expires_at: u64,
     pub client_id: String,
     pub client_secret: Option<String>,
+    pub relay_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -117,10 +118,79 @@ impl SoundCloudState {
     }
 }
 
+fn generate_pkce() -> (String, String, String) {
+    let mut verifier_bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut verifier_bytes);
+    let code_verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
+    let challenge_hash = Sha256::digest(code_verifier.as_bytes());
+    let code_challenge = URL_SAFE_NO_PAD.encode(challenge_hash);
+
+    let mut state_bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut state_bytes);
+    let expected_state = URL_SAFE_NO_PAD.encode(state_bytes);
+
+    (code_verifier, code_challenge, expected_state)
+}
+
+async fn wait_for_oauth_callback(
+    listener: TcpListener,
+    expected_state: &str,
+) -> Result<String, String> {
+    let (mut socket, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        listener.accept(),
+    )
+    .await
+    .map_err(|_| "Время ожидания авторизации в браузере истекло".to_string())?
+    .map_err(|e| e.to_string())?;
+
+    let mut buf = [0u8; 2048];
+    let n = socket.read(&mut buf).await.map_err(|e| e.to_string())?;
+    let req_str = String::from_utf8_lossy(&buf[..n]);
+    let first_line = req_str.lines().next().unwrap_or("");
+    let path_part = first_line.split_whitespace().nth(1).unwrap_or("/");
+    let callback_url = Url::parse(&format!("http://127.0.0.1:45821{path_part}"))
+        .map_err(|_| "Некорректный ответ OAuth".to_string())?;
+
+    let mut auth_code = None;
+    let mut returned_state = None;
+    let mut err_param = None;
+    for (k, v) in callback_url.query_pairs() {
+        if k == "code" {
+            auth_code = Some(v.to_string());
+        } else if k == "state" {
+            returned_state = Some(v.to_string());
+        } else if k == "error" {
+            err_param = Some(v.to_string());
+        }
+    }
+
+    let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body style='background:#0e0e10;color:#fff;font-family:sans-serif;text-align:center;padding-top:60px'><h2>Вход в SoundLite выполнен</h2><p>Эту вкладку можно закрыть.</p></body></html>";
+    let _ = socket.write_all(html.as_bytes()).await;
+
+    if let Some(err) = err_param {
+        return Err(format!("SoundCloud отклонил авторизацию: {err}"));
+    }
+    if returned_state.as_deref() != Some(expected_state) {
+        return Err("Ошибка проверки OAuth state".to_string());
+    }
+    auth_code.ok_or_else(|| "Код авторизации не получен".to_string())
+}
+
+fn persist_tokens(db: &DbState, tokens: &SoundCloudTokens) {
+    if let Ok(json_str) = serde_json::to_string(tokens) {
+        if let Ok(conn) = db.conn.lock() {
+            let _ = conn.execute(
+                "INSERT INTO kv_settings (key, value) VALUES ('sc_tokens', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![json_str],
+            );
+        }
+    }
+}
+
 fn map_track(t: ScApiTrack) -> TrackDto {
-    let artwork = t
-        .artwork_url
-        .map(|u| u.replace("-large.", "-t300x300."));
+    let artwork = t.artwork_url.map(|u| u.replace("-large.", "-t300x300."));
     TrackDto {
         id: t.id.to_string(),
         title: t.title,
@@ -169,17 +239,7 @@ pub async fn sc_start_oauth(
         return Err("Укажите SoundCloud Client ID".to_string());
     }
 
-    // Generate PKCE code_verifier & code_challenge (OAuth 2.1)
-    let mut verifier_bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut verifier_bytes);
-    let code_verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
-    let challenge_hash = Sha256::digest(code_verifier.as_bytes());
-    let code_challenge = URL_SAFE_NO_PAD.encode(challenge_hash);
-
-    let mut state_bytes = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut state_bytes);
-    let expected_state = URL_SAFE_NO_PAD.encode(state_bytes);
-
+    let (code_verifier, code_challenge, expected_state) = generate_pkce();
     let listener = TcpListener::bind("127.0.0.1:45821")
         .await
         .map_err(|e| format!("Не удалось открыть порт обратного вызова 45821: {e}"))?;
@@ -198,42 +258,8 @@ pub async fn sc_start_oauth(
         .open(auth_url.as_str(), None)
         .map_err(|e| format!("Не удалось открыть браузер: {e}"))?;
 
-    // Wait up to 120 seconds for one-shot OAuth callback
-    let (mut socket, _) = tokio::time::timeout(
-        std::time::Duration::from_secs(120),
-        listener.accept(),
-    )
-    .await
-    .map_err(|_| "Время ожидания авторизации в браузере истекло".to_string())?
-    .map_err(|e| e.to_string())?;
+    let code = wait_for_oauth_callback(listener, &expected_state).await?;
 
-    let mut buf = [0u8; 2048];
-    let n = socket.read(&mut buf).await.map_err(|e| e.to_string())?;
-    let req_str = String::from_utf8_lossy(&buf[..n]);
-    let first_line = req_str.lines().next().unwrap_or("");
-    let path_part = first_line.split_whitespace().nth(1).unwrap_or("/");
-    let callback_url = Url::parse(&format!("http://127.0.0.1:45821{path_part}"))
-        .map_err(|_| "Некорректный ответ OAuth".to_string())?;
-
-    let mut auth_code = None;
-    let mut returned_state = None;
-    for (k, v) in callback_url.query_pairs() {
-        if k == "code" {
-            auth_code = Some(v.to_string());
-        } else if k == "state" {
-            returned_state = Some(v.to_string());
-        }
-    }
-
-    let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body style='background:#0e0e10;color:#fff;font-family:sans-serif;text-align:center;padding-top:60px'><h2>Вход в SoundLite выполнен</h2><p>Эту вкладку можно закрыть.</p></body></html>";
-    let _ = socket.write_all(html.as_bytes()).await;
-
-    if returned_state.as_deref() != Some(expected_state.as_str()) {
-        return Err("Ошибка проверки OAuth state".to_string());
-    }
-    let code = auth_code.ok_or_else(|| "Код авторизации не получен".to_string())?;
-
-    // Exchange authorization code for tokens
     let client = net
         .build_client(RequestContour::Auth, Some("secure.soundcloud.com"))
         .await?;
@@ -270,22 +296,91 @@ pub async fn sc_start_oauth(
         refresh_token: token_res.refresh_token,
         expires_at: now + token_res.expires_in.unwrap_or(3600),
         client_id: cid,
-        client_secret: if secret_owned.is_empty() {
+        client_secret: if secret_owned.trim().is_empty() {
             None
         } else {
-            Some(secret_owned)
+            Some(secret_owned.trim().to_string())
         },
+        relay_url: None,
     };
 
-    if let Ok(json_str) = serde_json::to_string(&tokens) {
-        if let Ok(conn) = db.conn.lock() {
-            let _ = conn.execute(
-                "INSERT INTO kv_settings (key, value) VALUES ('sc_tokens', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                rusqlite::params![json_str],
-            );
-        }
+    persist_tokens(&db, &tokens);
+    *sc.tokens.write().await = Some(tokens);
+
+    sc_get_me_inner(&sc, &net).await
+}
+
+#[tauri::command]
+pub async fn sc_start_relay_oauth(
+    app: tauri::AppHandle,
+    sc: State<'_, SoundCloudState>,
+    net: State<'_, NetworkManager>,
+    db: State<'_, DbState>,
+    relay_url: String,
+) -> Result<UserProfileDto, String> {
+    let base = relay_url.trim().trim_end_matches('/').to_string();
+    if !base.starts_with("https://") && !base.starts_with("http://") {
+        return Err("Укажите корректный адрес сервера (начинается с https://)".to_string());
     }
+
+    let (code_verifier, code_challenge, expected_state) = generate_pkce();
+    let listener = TcpListener::bind("127.0.0.1:45821")
+        .await
+        .map_err(|e| format!("Не удалось открыть порт обратного вызова 45821: {e}"))?;
+
+    let mut login_url = Url::parse(&format!("{base}/auth/login"))
+        .map_err(|e| format!("Некорректный адрес сервера: {e}"))?;
+    login_url
+        .query_pairs_mut()
+        .append_pair("code_challenge", &code_challenge)
+        .append_pair("state", &expected_state);
+
+    app.shell()
+        .open(login_url.as_str(), None)
+        .map_err(|e| format!("Не удалось открыть браузер: {e}"))?;
+
+    let code = wait_for_oauth_callback(listener, &expected_state).await?;
+
+    let token_url = Url::parse(&format!("{base}/auth/token"))
+        .map_err(|e| format!("Некорректный URL обмена токена: {e}"))?;
+    let client = net
+        .build_client(RequestContour::Auth, token_url.host_str())
+        .await?;
+
+    let payload = serde_json::json!({
+        "code": code,
+        "code_verifier": code_verifier
+    });
+
+    let resp = client
+        .post(token_url)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| crate::network::classify_reqwest_error(&e))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("Сервер авторизации вернул ошибку HTTP {status}: {body}"));
+    }
+
+    let token_res: TokenResponse = resp.json().await.map_err(|e| e.to_string())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    let tokens = SoundCloudTokens {
+        access_token: token_res.access_token,
+        refresh_token: token_res.refresh_token,
+        expires_at: now + token_res.expires_in.unwrap_or(3600),
+        client_id: String::new(),
+        client_secret: None,
+        relay_url: Some(base),
+    };
+
+    persist_tokens(&db, &tokens);
     *sc.tokens.write().await = Some(tokens);
 
     sc_get_me_inner(&sc, &net).await

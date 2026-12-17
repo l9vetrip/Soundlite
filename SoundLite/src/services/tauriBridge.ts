@@ -56,6 +56,8 @@ export const bridge = {
   netGetConfig: () => invoke<NetworkConfig>("net_get_config"),
   netRunDiagnostics: () => invoke<DiagnosticsReport>("net_run_diagnostics"),
 
+  scStartRelayOAuth: (relayUrl: string) =>
+    invoke<UserProfile>("sc_start_relay_oauth", { relayUrl }),
   scStartOAuth: (clientId: string, clientSecret?: string) =>
     invoke<UserProfile>("sc_start_oauth", { clientId, clientSecret }),
   scRestoreSession: () => invoke<UserProfile | null>("sc_restore_session"),

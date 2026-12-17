@@ -2,12 +2,50 @@
   import { store } from "../stores/app.svelte";
   import { bridge } from "../services/tauriBridge";
 
+  let mode = $state<"relay" | "direct">("relay");
+  let relayUrl = $state("");
   let clientId = $state("");
   let clientSecret = $state("");
   let statusMsg = $state("");
   let loading = $state(false);
 
-  async function startOAuth() {
+  async function onAuthenticated(profile: Awaited<ReturnType<typeof bridge.scStartRelayOAuth>>) {
+    store.profile = profile;
+    store.auth = {
+      isAuthenticated: true,
+      username: profile.username,
+      avatarUrl: profile.avatarUrl,
+      clientIdConfigured: true,
+    };
+    store.authModalOpen = false;
+    statusMsg = "";
+    bridge
+      .scGetLikes()
+      .then((likes) => {
+        store.likedTracks = likes;
+        if (store.feedTracks.length === 0) store.feedTracks = likes;
+      })
+      .catch(() => {});
+  }
+
+  async function startRelayOAuth() {
+    if (!relayUrl.trim()) {
+      statusMsg = "Укажите адрес вашего сервера авторизации (Auth Relay).";
+      return;
+    }
+    loading = true;
+    statusMsg = "Открываю браузер для входа в SoundCloud...";
+    try {
+      const profile = await bridge.scStartRelayOAuth(relayUrl.trim());
+      await onAuthenticated(profile);
+    } catch (err) {
+      statusMsg = String(err);
+    } finally {
+      loading = false;
+    }
+  }
+
+  async function startDirectOAuth() {
     if (!clientId.trim()) {
       statusMsg = "Укажите Client ID приложения SoundCloud.";
       return;
@@ -19,19 +57,7 @@
         clientId.trim(),
         clientSecret.trim() ? clientSecret.trim() : undefined
       );
-      store.profile = profile;
-      store.auth = {
-        isAuthenticated: true,
-        username: profile.username,
-        avatarUrl: profile.avatarUrl,
-        clientIdConfigured: true,
-      };
-      store.authModalOpen = false;
-      statusMsg = "";
-      bridge
-        .scGetLikes()
-        .then((likes) => (store.likedTracks = likes))
-        .catch(() => {});
+      await onAuthenticated(profile);
     } catch (err) {
       statusMsg = String(err);
     } finally {
@@ -48,21 +74,57 @@
         <button class="close-btn" onclick={() => (store.authModalOpen = false)}>✕</button>
       </div>
 
-      <p class="modal-text">
-        Используется официальный поток <strong>OAuth 2.1 + PKCE</strong>. Пароль от аккаунта не
-        вводится в приложении — вход проходит на стороне SoundCloud в браузере (Redirect URI:
-        <code>http://127.0.0.1:45821/callback</code>).
-      </p>
+      <div class="mode-tabs">
+        <button
+          class="tab"
+          class:active={mode === "relay"}
+          onclick={() => {
+            mode = "relay";
+            statusMsg = "";
+          }}
+        >
+          Через сервер (для друзей)
+        </button>
+        <button
+          class="tab"
+          class:active={mode === "direct"}
+          onclick={() => {
+            mode = "direct";
+            statusMsg = "";
+          }}
+        >
+          Свой Client ID
+        </button>
+      </div>
 
-      <label class="field">
-        <span>SoundCloud Client ID</span>
-        <input type="text" bind:value={clientId} placeholder="Введите Client ID" />
-      </label>
-
-      <label class="field">
-        <span>Client Secret (если требуется приложением)</span>
-        <input type="password" bind:value={clientSecret} placeholder="Опционально" />
-      </label>
+      {#if mode === "relay"}
+        <p class="modal-text">
+          <strong>Client ID</strong> и <strong>Client Secret</strong> хранятся на вашем сервере
+          авторизации (<code>auth-relay/worker.js</code>), поэтому друзья могут входить без своих
+          ключей.
+        </p>
+        <label class="field">
+          <span>Адрес Auth Relay сервера</span>
+          <input
+            type="text"
+            bind:value={relayUrl}
+            placeholder="https://soundlite-auth-relay.example.workers.dev"
+          />
+        </label>
+      {:else}
+        <p class="modal-text">
+          Прямой поток <strong>OAuth 2.1 + PKCE</strong>. В настройках приложения SoundCloud укажите
+          Redirect URI: <code>http://127.0.0.1:45821/callback</code>.
+        </p>
+        <label class="field">
+          <span>SoundCloud Client ID</span>
+          <input type="text" bind:value={clientId} placeholder="Введите Client ID" />
+        </label>
+        <label class="field">
+          <span>Client Secret</span>
+          <input type="password" bind:value={clientSecret} placeholder="Введите Client Secret" />
+        </label>
+      {/if}
 
       {#if statusMsg}
         <p class="status-note">{statusMsg}</p>
@@ -70,7 +132,11 @@
 
       <div class="modal-actions">
         <button class="secondary-btn" onclick={() => (store.authModalOpen = false)}>Закрыть</button>
-        <button class="primary-btn" disabled={loading} onclick={startOAuth}>
+        <button
+          class="primary-btn"
+          disabled={loading}
+          onclick={mode === "relay" ? startRelayOAuth : startDirectOAuth}
+        >
           {loading ? "Ожидание браузера..." : "Войти через браузер"}
         </button>
       </div>
@@ -90,7 +156,7 @@
   }
 
   .modal-card {
-    width: 440px;
+    width: 460px;
     max-width: calc(100vw - 32px);
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
@@ -110,6 +176,27 @@
   .modal-header h2 {
     margin: 0;
     font-size: 17px;
+  }
+
+  .mode-tabs {
+    display: flex;
+    gap: 8px;
+  }
+
+  .tab {
+    flex: 1;
+    height: 32px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-root);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 12.5px;
+  }
+
+  .tab.active {
+    background: var(--accent-soft);
+    border-color: var(--border-accent);
+    color: var(--text-primary);
   }
 
   .close-btn {

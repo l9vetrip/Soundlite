@@ -126,6 +126,7 @@ pub fn run() {
             network::net_get_config,
             network::net_run_diagnostics,
             soundcloud::sc_start_oauth,
+            soundcloud::sc_start_relay_oauth,
             soundcloud::sc_restore_session,
             soundcloud::sc_logout,
             soundcloud::sc_search_tracks,
